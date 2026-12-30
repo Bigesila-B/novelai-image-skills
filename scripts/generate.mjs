@@ -1,11 +1,13 @@
 #!/usr/bin/env node
-// NovelAI 直连 API 生成脚本（技能 novelai-image 专用，无第三方依赖，Node 18+）
+// NovelAI 直连 API 生成脚本（Node 18+，仅精准参考的本地图像预处理需要 Python + Pillow）
 //
 // 用法：
 //   NAI_TOKEN_FILE=<token文件> node generate.mjs --prompt "1girl, ..." [--model v4.5-full]
 //     [--negative "..."] [--width 832 --height 1216] [--steps 23] [--scale 5]
 //     [--sampler k_euler_ancestral] [--seed N] [--n 2] [--out DIR] [--attempts 5]
 //     [--concurrency 2] [--timeout-ms 120000] [--prompts-file FILE] [--no-quality] [--quiet]
+//     [--ref FILE --ref-mode character|style|both --ref-strength N --ref-fidelity N]...
+//     [--dry-run] [--max-ref-anlas N]  仅计算参考附加费，不含基础生图费用。
 //
 // 令牌来源（四选一，优先级从高到低）：--token-file、环境变量 NAI_TOKEN_FILE、环境变量 NAI_TOKEN、
 // 技能目录凭据文件 credentials/api-token.txt（首次 --save-credential 保存后自动生效，免登录直连）。
@@ -35,6 +37,7 @@ import http from "node:http";
 import https from "node:https";
 import tls from "node:tls";
 import { fileURLToPath } from "node:url";
+import { planReferences, readReferenceOption } from "./precise-reference.mjs";
 
 const HOST_ALLOWLIST = new Set(["image.novelai.net", "api.novelai.net"]);
 const PRIMARY_ENDPOINT = { url: "https://image.novelai.net/ai/generate-image", timeoutMs: null };
@@ -104,12 +107,19 @@ const MODELS = {
 function parseArgs(argv) {
   const a = {
     n: 1, attempts: 5, out: "nai-output", quality: true, quiet: false,
+    refs: [], dryRun: false,
     concurrency: 1, timeoutMs: 120000, prompts: [], fallback: false, blockNsfw: false, saveCredential: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i];
-    const next = () => { if (i + 1 >= argv.length) fail(`missing value for ${k}`); return argv[++i]; };
+    const next = () => {
+      if (i + 1 >= argv.length || argv[i + 1].startsWith("--")) fail(`missing value for ${k}`);
+      return argv[++i];
+    };
+    if (readReferenceOption(a.refs, k, next)) continue;
     switch (k) {
+      case "--dry-run": a.dryRun = true; break;
+      case "--max-ref-anlas": a.maxRefAnlas = next(); break;
       case "--prompt": a.prompts.push(next()); break;
       case "--prompt-file":
       case "--prompts-file": {
@@ -146,14 +156,22 @@ function parseArgs(argv) {
       default: fail(`unknown argument: ${k}`);
     }
   }
+  if ((a.dryRun || a.refs.length) && (a.saveCredential || a.check || a.saveProxy !== undefined)) {
+    fail("--dry-run 或参考图不可与 --save-credential、--save-proxy、--check 混用");
+  }
   if (a.prompts.length === 0 && !a.saveCredential && !a.check && a.saveProxy === undefined) fail("--prompt or --prompts-file is required (omit only with --save-credential / --save-proxy / --check)");
   a.model = a.model || "v4.5-full";
-  if (!MODELS[a.model]) fail(`unknown model "${a.model}". available: ${Object.keys(MODELS).join(", ")}`);
+  if (!Object.hasOwn(MODELS, a.model)) fail(`unknown model "${a.model}". available: ${Object.keys(MODELS).join(", ")}`);
   if (!Number.isInteger(a.n) || a.n < 1 || a.n > 32) fail("--n must be 1..32");
   if (!Number.isInteger(a.attempts) || a.attempts < 1 || a.attempts > 20) fail("--attempts must be 1..20");
   if (!Number.isInteger(a.concurrency) || a.concurrency < 1 || a.concurrency > 4) fail("--concurrency must be 1..4");
   if (!Number.isInteger(a.timeoutMs) || a.timeoutMs < 5000 || a.timeoutMs > 600000) fail("--timeout-ms must be 5000..600000");
   if (a.seed !== undefined && (!Number.isInteger(a.seed) || a.seed < 0 || a.seed >= 2 ** 32)) fail("--seed must be a uint32");
+  for (const key of ["width", "height", "steps"]) {
+    if (a[key] !== undefined && (!Number.isSafeInteger(a[key]) || a[key] <= 0)) fail(`--${key} must be a positive integer`);
+  }
+  if (a.scale !== undefined && !Number.isFinite(a.scale)) fail("--scale must be a number");
+  if (a.dryRun) return a;
   // 代理生效优先级：--proxy 参数 > 环境变量 NAI_PROXY > credentials/settings.json
   a.proxyArg = a.proxy ?? null;
   const proxyStr = a.proxy ?? process.env.NAI_PROXY ?? loadProxyFromSettings();
@@ -249,6 +267,7 @@ function buildPayload(args, cfg, promptText, seed) {
       negative_prompt: uc,
       v4_prompt: { caption: { base_caption: prompt, char_captions: [] }, use_coords: false, use_order: true },
       v4_negative_prompt: { caption: { base_caption: uc, char_captions: [] }, legacy_uc: false },
+      ...args.referencePlan.parameters,
     },
   };
 }
@@ -276,7 +295,7 @@ async function fetchViaProxy({ url, method, headers, body, timeoutMs, proxy }) {
     req.on("error", reject);
     req.end();
   });
-  const tlsSocket = tls.connect({ socket, servername: target.hostname });
+  const tlsSocket = tls.connect({ socket, servername: target.hostname, ALPNProtocols: ["http/1.1"] });
   const res = await new Promise((resolve, reject) => {
     const req = https.request({
       host: target.hostname,
@@ -314,7 +333,7 @@ async function checkAuth(token, tokenKind, args) {
       status = got.res.status;
       text = got.buf.toString("utf8");
     } else {
-      const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+      const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` }, redirect: "error", signal: AbortSignal.timeout(30000) });
       status = res.status;
       text = await res.text();
     }
@@ -322,14 +341,19 @@ async function checkAuth(token, tokenKind, args) {
     fail(`network error reaching ${url}: ${e.message}\n—— 本机无法直连 NovelAI：加 --proxy http://127.0.0.1:7897 走本地代理（Clash/v2Ray 混合端口），或在代理客户端开 TUN/系统代理模式`);
   }
   if (status === 401) fail("令牌无效（401）——确认完整复制（pst- 开头的一整行，无引号无换行断裂），且没有因重新生成令牌而被吊销");
-  if (status !== 200) fail(`unexpected HTTP ${status} from ${url}: ${text.slice(0, 200)}`);
-  const data = JSON.parse(text);
+  if (status !== 200) fail(`unexpected HTTP ${status} from ${url}`);
+  let data;
+  try { data = JSON.parse(text); } catch { fail("订阅信息格式无效"); }
+  const { fixedTrainingStepsLeft, purchasedTrainingSteps } = data.trainingStepsLeft ?? {};
+  const anlas = [fixedTrainingStepsLeft, purchasedTrainingSteps].every(Number.isSafeInteger)
+    ? fixedTrainingStepsLeft + purchasedTrainingSteps : null;
   console.log(JSON.stringify({
     ok: true,
     tokenKind,
     tier: data.tier,
     tierName: TIER_NAMES[data.tier] ?? "unknown",
     active: data.active,
+    anlas,
     expiresAt: data.expiresAt ?? null,
     proxy: args.proxy ? args.proxy.host : null,
     proxySource: args.proxySource,
@@ -343,27 +367,18 @@ async function fetchWithWatch({ url, token, body, timeoutMs, quiet, label, proxy
     log(quiet, `  ${label} waiting ${s}s / ${Math.round(timeoutMs / 1000)}s`);
   }, 5000);
   if (typeof beat.unref === "function") beat.unref();
-  const timeoutPromise = new Promise((_, reject) => {
-    const t = setTimeout(() => {
-      reject(Object.assign(new Error(`timeout after ${timeoutMs}ms on ${url}`), { timedOut: true }));
-    }, timeoutMs);
-    if (typeof t.unref === "function") t.unref();
-  });
   const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
   try {
     let res, buf;
     if (proxy) {
       ({ res, buf } = await fetchViaProxy({ url, method, headers, body, timeoutMs, proxy }));
     } else {
-      res = await Promise.race([
-        fetch(url, { method, headers, body }),
-        timeoutPromise,
-      ]);
+      res = await fetch(url, { method, headers, body, redirect: "error", signal: AbortSignal.timeout(timeoutMs) });
       buf = Buffer.from(await res.arrayBuffer());
     }
     return { res, buf, elapsedMs: Date.now() - started };
   } catch (e) {
-    if (e.timedOut) throw e;
+    if (e.name === "TimeoutError") throw new Error(`timeout after ${timeoutMs}ms on ${url}`);
     throw new Error(`network error on ${url}: ${e.message}`);
   } finally {
     clearInterval(beat);
@@ -385,6 +400,7 @@ async function callGenerate(token, payload, args, label) {
           url: ep.url, token, body, timeoutMs, quiet: args.quiet, label, proxy: args.proxy,
         });
       } catch (e) {
+        if (args.refs.length) throw new Error(`${e.message}。参考请求结果未知，已停止自动重发，请先核对生成记录和费用。`);
         lastErr = e;
         log(args.quiet, `  ${label} ${e.message}`);
         continue;
@@ -396,15 +412,18 @@ async function callGenerate(token, payload, args, label) {
           elapsedMs: got.elapsedMs,
         };
       }
-      const text = got.buf.toString("utf8").slice(0, 500);
+      // Never print a response that could echo an uploaded image.
+      const text = args.refs.length ? "" : got.buf.toString("utf8").slice(0, 500);
       lastErr = new Error(`HTTP ${got.res.status} on ${ep.url}: ${text}`);
       log(args.quiet, `  ${label} ${lastErr.message.slice(0, 180)}`);
       const retryable = got.res.status === 429 || /concurrency/i.test(text);
       if (got.res.status === 401) throw new Error(`令牌失效（401，来源: ${args.tokenSource ?? "unknown"}）——回阶段零重新获取令牌并用 --save-credential 刷新，或在浏览器重新登录提取`);
-      if (got.res.status === 402) throw new Error("Anlas 不足（402）——改用 v4.5-full 普通尺寸免费，或充值/降低参数");
+      if (got.res.status === 402) throw new Error("Anlas 不足（402）。精准参考在 Opus 下也有附加费。");
       if (got.res.status === 403) throw new Error(`请求被拒绝（403，可能为内容政策）: ${text}`);
+      if (args.refs.length && !retryable) throw new Error(`精准参考请求失败（HTTP ${got.res.status}），请核对模型、图片和参数。未自动重发。`);
       if (got.res.status === 400 || got.res.status === 404 || got.res.status === 405 || got.res.status === 415 || got.res.status === 422) continue;
       if (retryable) {
+        if (attempt === args.attempts) break;
         const waitMs = Math.min(8000, 1000 * (2 ** (attempt - 1)));
         log(args.quiet, `  ${label} concurrent lock, waiting ${waitMs / 1000}s then retry`);
         await sleep(waitMs);
@@ -481,6 +500,19 @@ async function mapPool(items, concurrency, fn) {
   return out;
 }
 
+function savePng(outDir, stem, data) {
+  for (let n = 1; ; n++) {
+    const suffix = n === 1 ? "" : `_${String(n).padStart(2, "0")}`;
+    const fp = path.join(outDir, `${stem}${suffix}.png`);
+    try {
+      fs.writeFileSync(fp, data, { flag: "wx" });
+      return fp;
+    } catch (e) {
+      if (e.code !== "EEXIST") throw e;
+    }
+  }
+}
+
 async function generateOne(job, args, cfg, tok, outDir, manifestPath) {
   const { index, total, prompt, seed } = job;
   const label = `[${index}/${total}]`;
@@ -488,25 +520,26 @@ async function generateOne(job, args, cfg, tok, outDir, manifestPath) {
   log(args.quiet, `${label} model=${cfg.id} ${args.width}x${args.height} steps=${args.steps} scale=${args.scale} seed=${seed}${cfg.verified ? "" : " (model id unverified)"}`);
   const { buf, endpoint, attempt, contentType, elapsedMs } = await callGenerate(tok, payload, args, label);
   const pngs = unzipFiles(buf).filter((f) => f.name.toLowerCase().endsWith(".png"));
+  if (args.refs.length && (!pngs.length || pngs.some(({ data }) =>
+      data.subarray(0, 8).toString("hex") !== "89504e470d0a1a0a" ||
+      data.subarray(-12).toString("hex") !== "0000000049454e44ae426082"))) {
+    throw new Error("精准参考请求没有返回完整 PNG，已停止，请核对费用后再试。");
+  }
   if (pngs.length === 0) {
     throw new Error(`response contained no PNG data (content-type: ${contentType}; head: ${JSON.stringify(buf.subarray(0, 120).toString("latin1"))})`);
   }
   const ts = timestamp();
-  const files = [];
-  pngs.forEach((png, j) => {
-    const name = pngs.length > 1
-      ? `NAI_${cfg.label}_${ts}_${String(j + 1).padStart(2, "0")}.png`
-      : `NAI_${cfg.label}_${ts}.png`;
-    const fp = path.join(outDir, name);
-    fs.writeFileSync(fp, png.data);
-    files.push(fp);
-  });
+  const files = pngs.map(png => savePng(outDir, `NAI_${cfg.label}_${ts}`, png.data));
+  const summary = args.referencePlan.summary;
   const record = {
     ts: new Date().toISOString(), file: files.map((f) => path.resolve(f)),
     model: args.model, model_id: cfg.id, prompt: payload.input, negative: payload.parameters.negative_prompt,
     width: args.width, height: args.height, steps: args.steps, scale: args.scale,
     sampler: args.sampler, seed, n: pngs.length,
     endpoint, attempts_used: attempt, elapsed_ms: elapsedMs, via: "api-script",
+    ...(args.refs.length ? {
+      references: summary.references, reference_anlas_per_image: summary.reference_anlas_per_image,
+    } : {}),
   };
   fs.appendFileSync(manifestPath, JSON.stringify(record) + "\n");
   log(args.quiet, `  ${label} saved ${files.length} file(s) in ${(elapsedMs / 1000).toFixed(1)}s, attempts=${attempt}`);
@@ -514,8 +547,42 @@ async function generateOne(job, args, cfg, tok, outDir, manifestPath) {
 }
 
 async function main() {
+  if (process.argv.slice(2).includes("--help")) {
+    console.log(`node scripts/generate.mjs --prompt "..." [--model v4.5-full] [--n 1] [--out DIR]
+  --ref FILE           添加一张本地 PNG/JPEG/WebP，可重复。以下选项作用于最近一张图
+  --ref-mode MODE      character（默认）、style、both（角色＋画风）
+  --ref-strength N     V4.5 取 0–1，V5 取 0–5，默认 1
+  --ref-fidelity N     仅 V4.5，取 0–1，默认 1
+  --ref-same-outfit on|off  V5 角色或组合参考，分别默认 off / on
+  --dry-run            本地验证并估算费用，不读取令牌、不联网、不写文件
+  --max-ref-anlas N    限制整批参考附加费（每张参考 × 每张成图 × 5），不含基础费用
+  --check              检查订阅，勿与参考图选项混用
+  示例：node scripts/generate.mjs --dry-run --prompt "reading" --ref a.png --ref b.jpg --ref-mode style
+  详见 references/precise-reference.md。`);
+    return;
+  }
   const args = parseArgs(process.argv.slice(2));
   const cfg = MODELS[args.model];
+
+  args.width ??= 832;
+  args.height ??= 1216;
+  args.steps ??= cfg.steps;
+  args.scale ??= cfg.scale;
+  args.sampler ??= "k_euler_ancestral";
+  args.referencePlan = planReferences(args.refs, args.model, args.prompts.length * args.n, args.maxRefAnlas);
+  const summary = args.referencePlan.summary;
+  if (args.dryRun) {
+    console.log(JSON.stringify({
+      ok: true, dry_run: true, model: args.model, model_id: cfg.id,
+      width: args.width, height: args.height, steps: args.steps,
+      scale: args.scale, sampler: args.sampler, ...summary,
+    }, null, 2));
+    return;
+  }
+  if (args.refs.length) {
+    log(args.quiet, `精准参考：${args.refs.length} 张参考 × ${summary.outputs} 张成图，预计附加 ${summary.reference_anlas_total} Anlas`);
+    for (const warning of summary.warnings) log(args.quiet, warning);
+  }
 
   if (args.saveProxy !== undefined) {
     const raw = args.saveProxy.trim();
@@ -564,12 +631,6 @@ async function main() {
     return;
   }
 
-  args.width = args.width ?? 832;
-  args.height = args.height ?? 1216;
-  args.steps = args.steps ?? cfg.steps;
-  args.scale = args.scale ?? cfg.scale;
-  args.sampler = args.sampler ?? "k_euler_ancestral";
-
   const outDir = path.resolve(args.out);
   fs.mkdirSync(outDir, { recursive: true });
   const manifestPath = path.join(outDir, "manifest.jsonl");
@@ -596,6 +657,7 @@ async function main() {
     manifest: manifestPath,
     elapsed_ms: totalMs,
     concurrency: args.concurrency,
+    ...(args.refs.length ? { reference_anlas_total: summary.reference_anlas_total } : {}),
     records: results,
   }, null, 1));
 }
