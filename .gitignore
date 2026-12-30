@@ -1,3 +1,14 @@
 # 本地密钥与生成产物不入库
 credentials/
 nai-output/
+api-token.txt
+.env
+.env.*
+__pycache__/
+*.pyc
+# 参考素材和离线预览留在本地
+*.png
+*.jpg
+*.jpeg
+*.webp
+manifest.jsonl

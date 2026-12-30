@@ -1,9 +1,10 @@
 # novelai-image
 
-供 ZCode / AI agent 使用的 NovelAI 生图技能：浏览器登录 novelai.net，按模型版本撰写 Danbooru 风格提示词，通过直连 API 脚本生成图片并交付。
+供 Codex、ZCode 等 AI Agent 使用的 NovelAI 生图技能。支持按模型撰写提示词、从图片参考人物或画风、直连 API 生成图片和记录参数。
 
 ## 功能
 
+- **精准参考**支持角色、画风、角色＋画风和多图混用。可为每张图设置独立强度，并在本地预检图片、估算附加费。
 - **登录方式**：Persistent API Token（推荐）/ 浏览器已有会话 / Cookie / 账密代填 / 手动登录
 - **首次引导配置**：agent 一次性问清登录方式和代理端口，测试连通后一条命令保存；令牌 + 代理设置持久化在本地 `credentials/`，**新开对话自动生效**
 - **模型**：V5 Full/Curated、V4.5 Full/Curated、V4 Full/Curated（Anime V3 走 UI 流程）
@@ -15,6 +16,20 @@
 ## 安装
 
 克隆或解压本仓库到 agent 的技能目录（例如 ZCode 的 `~/.agents/skills/`），目录名保持 `novelai-image`。
+
+普通文生图需要 Node.js 18+。精准参考还需要 Python 3 与 Pillow 9.1+，无需安装 npm 依赖。
+
+## 精准参考示例
+
+在对话中附上两张图并说明「用第一张的人物，第二张的画风，画她在窗前读书，先告诉我费用」。同一张图同时提供角色和画风时用 `both`。
+
+```sh
+node scripts/generate.mjs --dry-run --model v4.5-full --prompt "reading by a window" --ref "人物.png" --ref-mode character --ref-strength 0.9 --ref "画风.jpg" --ref-mode style --ref-strength 0.55
+```
+
+此命令只在本机预检。两张参考图生成一张图，预计额外消耗 **10 Anlas**，基础生成费另计。确认后移除 `--dry-run` 并加 `--max-ref-anlas 10` 即可提交。多张角色参考可能融合人物特征。
+
+参数、依赖、V4.5 保真度、V5 同装偏好和多图用法见 [精准参考指南](references/precise-reference.md)。运行 `node --test tests/precise-reference.test.mjs` 可离线自测，无需令牌。
 
 ## 首次使用（引导配置）
 
@@ -56,8 +71,8 @@ node scripts/generate.mjs \
 
 ## 安全说明
 
-- 令牌和用户设置只保存在本地 `credentials/`（`api-token.txt` + `settings.json`，0600），已被 `.gitignore` 排除，不会进入 git 历史。
-- 分享或打包本技能前删除 `credentials/` 目录。
+- 本地持久化功能会将令牌和设置明文保存在 `credentials/`。也可以仅通过 `NAI_TOKEN_FILE` 提供技能目录外的令牌文件。不要将令牌放入提示词、源码、聊天或提交记录。
+- 发布时只打包已审核的源码、文档和测试。排除 `credentials/`、环境变量文件、用户参考图、生成图片和台账。保留本机现有配置。
 - 脚本只向 `image.novelai.net` / `api.novelai.net` 发请求，并校验 DNS 解析结果不是内网地址；`check-tag.mjs` 只读 `danbooru.donmai.us` 的 tags.json（不带凭据，UA 固定 `curl/8.7.1` 通过 Cloudflare 挑战）。
-- Anlas 计费与网页端一致：V4.5 Full 普通尺寸 + ≤28 步对 Opus 订阅免费。
+- Opus 普通尺寸单张文生图在不超过 28 步时通常免基础费用。V5 另有使用额度。[精准参考](https://docs.novelai.net/en/image/precisereference/)每张参考图每张成图额外计费 5 Anlas。
 - NovelAI 同时只允许一枚 Persistent API Token，重新生成会使旧的失效。

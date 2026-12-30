@@ -79,12 +79,20 @@ const s = JSON.parse(localStorage["session"]);
   - V4.5 Full Heavy UC（实测）：`nsfw, lowres, artistic error, film grain, scan artifacts, worst quality, bad quality, jpeg artifacts, very displeasing, chromatic aberration, dithering, halftone, screentone, multiple views, logo, too many watermarks, negative space, blank page`
   - Quality Tags: Standard 给 V4.5 Full 实际追加的是 `, very aesthetic, masterpiece, no text`（与文档略有出入，以抓包为准）
 
+### 5.2.1 精准参考
+
+[scripts/precise-reference.mjs](../scripts/precise-reference.mjs) 将预处理图片按传入顺序填入五组等长的 `director_reference_*` 数组，使用普通 `action: "generate"` 请求。图像为不含链接前缀的 PNG Base64，对应的描述、强度、次级强度和提取量均按相同顺序排列。无参考图时不添加这些数组。
+
+- V4.5 的次级强度为 `1 - fidelity`，V5 固定为 0。两者提取量均为 1。
+- 描述的 `caption.base_caption` 使用 `character`、`style`、`character&style`。V5 选择角色沿用衣装时用 `character_mainoutfit`，组合参考不沿用衣装时用 `character&style_anyoutfit`。
+- [官方 API 结构](https://image.novelai.net/docs/) 与 [模型功能说明](https://docs.novelai.net/en/image/precisereference/) 分别描述接口字段与界面选项。脚本支持的模式、费用及预检步骤见 [精准参考指南](precise-reference.md)。
+
 ### 5.3 响应与解包
 
 - 成功：HTTP 200，`content-type: binary/octet-stream`，body 是 **ZIP**（`PK` 魔数），内含 `image_0.png`。
 - **ZIP 里的 PNG 是 DEFLATE 压缩（method 8）**，不是老资料说的 store——直接扫 PNG 签名会失败，必须真解压（`zlib.inflateRawSync`，脚本已实现）。
-- 失败码：401 令牌失效；402 Anlas 不足；403 内容政策；429 并发限制（1 秒间隔重试 ≥5 次）。
-- API 生成与 UI 消耗相同的 Anlas 规则。
+- 401 表示令牌失效，402 表示余额不足，403 表示拒绝请求，429 为并发限制。脚本遇到 429 默认最多尝试 5 次，等待间隔为 1、2、4、8 秒。
+- 当精准参考请求超时或响应异常时，先查询余额、检查台账，避免已扣费的任务被重复提交。
 
 ### 5.4 抓包方法（载荷变更时复现）
 
@@ -105,7 +113,7 @@ const s = JSON.parse(localStorage["session"]);
 - **提示词输入**：`locator.fill()/type()` 对 NAI 自定义编辑器**必定失败**（报 clipboard/"Active element" 错误）。正确做法：`cua.click` 输入框坐标（约 200,225）→ `cua.keypress({keys:["Control","a"]})` 全选覆盖 → `cua.type({text})`，同一 JS 批次内完成防焦点丢失；用 `getByRole("paragraph").innerText()` 校验字符数一致。
 - **模型切换**：原生 `combobox "Select the Model"` 在视口外点不到。点可见控件（左上角当前模型名，约 126,92）→ 快照出现 `listbox` → `getByRole("option", { name: /NAI Diffusion V4\.5 Full/ })` 点击。选项全名带描述后缀，用正则匹配。
 - **Generate**：左下角按钮（约 194,688），名称含费用（如 "Generate 1 Image 0 Anlas"）。
-- **费用观察**：V5 Curated 832×1216/23 步收 26 Anlas；V4.5 Full 同参数 **0 Anlas**（Opus 免费）。切模型后部分参数会重置（Guidance 7→5）。
+- **当时的费用观察**：V5 Curated 832×1216/23 步曾收取 26 Anlas，V4.5 Full 同参数曾为 0 Anlas。此历史值不用于估算新请求。请按当前订阅、V5 额度、参考图数量和输出参数核对费用。
 - **付费墙**：弹窗文案 "The paint's run dry. You need a subscription or to purchase Anlas to continue."（Anlas 不足/订阅过期）。检测关键词 `paint's run dry`、`purchase anlas`。
 - **顶部状态**：Anlas 余额在顶栏；"0% of Opus Generations remaining" 是 Opus 生成额度指示。
 - **登录表单**：有 reCAPTCHA 和 Google 登录入口；自动化点表单内按钮可能被遮挡（force 也超时），登录环节优先让用户手动。
